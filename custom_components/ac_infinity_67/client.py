@@ -90,21 +90,28 @@ class ACInfinity67Client:
                 self._notify_state()
                 raise RuntimeError(self.last_error)
 
-            client = BleakClient(device, timeout=20)
+            client = None
             try:
                 if establish_connection is not None:
                     client = await establish_connection(
                         BleakClient,
                         device,
                         self.address,
+                        disconnected_callback=self._handle_disconnect,
                         max_attempts=3,
                     )
                 else:
+                    client = BleakClient(
+                        device, timeout=20, disconnected_callback=self._handle_disconnect
+                    )
                     await client.connect()
-                await client.start_notify(
-                    NOTIFY_CHARACTERISTIC_UUID, self._handle_notify
-                )
                 self._client = client
+                await client.start_notify(
+                    NOTIFY_CHARACTERISTIC_UUID,
+                    lambda char, data: self._handle_notify(client, char, data),
+                )
+                if self._client is not client or not client.is_connected:
+                    raise ConnectionError("BLE disconnected during notification setup")
                 self.available = True
                 self.last_connect_success = self._now()
                 self.last_error = None
@@ -115,14 +122,29 @@ class ACInfinity67Client:
                 )
                 self._notify_state()
             except Exception as exc:
+                self._client = None
                 self.available = False
                 self.last_error = str(exc)
                 self._notify_state()
-                try:
-                    await client.disconnect()
-                except Exception:
-                    pass
+                if client is not None:
+                    await self._close_failed_client(client)
                 raise
+
+    async def _close_failed_client(self, client: BleakClient) -> None:
+        try:
+            await client.disconnect()
+        except Exception:
+            _LOGGER.debug("Failed to close BLE connection", exc_info=True)
+
+    def _handle_disconnect(self, client: BleakClient) -> None:
+        """Let the existing retry timers reconnect after an unexpected drop."""
+        if client is not self._client:
+            return
+        self._client = None
+        self.available = False
+        self.last_error = "Unexpected BLE disconnect"
+        _LOGGER.debug("Unexpected BLE disconnect from %s", self.address)
+        self._notify_state()
 
     async def disconnect(self) -> None:
         async with self._lock:
@@ -139,21 +161,29 @@ class ACInfinity67Client:
                 self._notify_state()
 
     async def set_speed(self, speed: int) -> None:
+        frame = speed_frame(speed)
         await self.connect()
-        assert self._client is not None
-        try:
-            await self._client.write_gatt_char(
-                CONTROL_CHARACTERISTIC_UUID, speed_frame(speed), response=True
-            )
+        async with self._lock:
+            client = self._client
+            if client is None:
+                raise ConnectionError("BLE disconnected before speed change")
+            try:
+                await client.write_gatt_char(
+                    CONTROL_CHARACTERISTIC_UUID, frame, response=True
+                )
+                if client is not self._client or not client.is_connected:
+                    raise ConnectionError("BLE disconnected during speed change")
+            except Exception as exc:
+                self._client = None
+                self.available = False
+                self.last_error = str(exc)
+                self._notify_state()
+                await self._close_failed_client(client)
+                raise
             self.speed = speed
             self.available = True
             self.last_error = None
             self._notify_state()
-        except Exception as exc:
-            self.available = False
-            self.last_error = str(exc)
-            self._notify_state()
-            raise
 
     def diagnostics(self) -> dict[str, object]:
         """Return non-secret runtime state for Home Assistant diagnostics."""
@@ -171,8 +201,10 @@ class ACInfinity67Client:
         }
 
     def _handle_notify(
-        self, _characteristic: BleakGATTCharacteristic, data: bytearray
+        self, client: BleakClient, _characteristic: BleakGATTCharacteristic, data: bytearray
     ) -> None:
+        if client is not self._client:
+            return
         telemetry = parse_telemetry(data)
         if telemetry is None:
             return
